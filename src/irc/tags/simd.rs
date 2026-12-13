@@ -9,6 +9,16 @@ pub(crate) fn parse(src: &str, pos: &mut usize) -> Option<RawTags> {
   *pos += end + 2; // skip '@' + space
 
   let remainder = &src[..end];
+  #[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512bw",
+    target_feature = "avx512f"
+  ))]
+  if let Some(tags) = compact_tags(remainder) {
+    return Some(tags);
+  }
+
   let mut tags = Array::<128, TagPair>::new();
   let mut offset = 0;
 
@@ -39,6 +49,88 @@ pub(crate) fn parse(src: &str, pos: &mut usize) -> Option<RawTags> {
   }
 
   Some(RawTags(tags.to_vec()))
+}
+
+#[cfg(all(
+  target_arch = "x86_64",
+  target_feature = "avx512vbmi2",
+  target_feature = "avx512bw",
+  target_feature = "avx512f"
+))]
+#[inline(always)]
+fn compact_tags(input: &[u8]) -> Option<RawTags> {
+  use core::arch::x86_64::{
+    _mm512_add_epi16, _mm512_castsi512_si256, _mm512_cvtepu8_epi16, _mm512_loadu_si512,
+    _mm512_maskz_compress_epi8, _mm512_set1_epi16, _mm512_storeu_si512,
+  };
+
+  const MAX_OFFSETS: usize = 2 * 128;
+  const WORDS: usize = 32;
+  const LANES: [u8; 64] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+  ];
+
+  if input.len() > u16::MAX as usize || input.len() < V::SIZE {
+    return None;
+  }
+
+  let mut offsets = [0u16; MAX_OFFSETS + WORDS];
+  let mut n = 0;
+  for base in (0..input.len()).step_by(V::SIZE) {
+    let chunk = if input.len() - base >= V::SIZE {
+      V::load_unaligned(input, base)
+    } else {
+      V::load_unaligned_remainder(input, base)
+    };
+    let eq = chunk.eq(b'=').movemask().bits();
+    let semi = chunk.eq(b';').movemask().bits();
+    if eq | semi == 0 {
+      continue;
+    }
+    // we only want the first '=' in a=b=c.
+    // if n is odd, we're still reading a value from an earlier block.
+    let diff = semi.wrapping_sub(eq).wrapping_sub((n & 1) as u64);
+    let keep = (eq & diff) | (semi & !diff);
+    let count = keep.count_ones() as usize;
+    if count > WORDS || n + count > MAX_OFFSETS {
+      return None;
+    }
+    // SAFETY: We read all 64 bytes of LANES. We leave 32 extra slots in offsets
+    // because we always write 32 at a time.
+    unsafe {
+      let lanes = _mm512_loadu_si512(LANES.as_ptr().cast());
+      let packed = _mm512_maskz_compress_epi8(keep, lanes);
+      let words = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(packed));
+      let absolute = _mm512_add_epi16(words, _mm512_set1_epi16(base as i16));
+      _mm512_storeu_si512(offsets.as_mut_ptr().add(n).cast(), absolute);
+    }
+    n += count;
+  }
+
+  if n & 1 != 0 {
+    offsets[n] = input.len() as u16;
+    n += 1;
+  }
+
+  let mut start = 0u32;
+  let (pairs, _) = offsets[..n].as_chunks::<2>();
+  let tags = pairs
+    .iter()
+    .map(|&[eq, end]| {
+      let eq = eq as u32;
+      let end = end as u32;
+      let tag = TagPair {
+        key_start: start + 1,
+        key_end: (eq - start) as u16,
+        value_end: (end - eq - 1) as u16,
+      };
+      start = end + 1;
+      tag
+    })
+    .collect();
+  Some(RawTags(tags))
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +297,44 @@ fn find_first(data: &[u8], byte: u8) -> Option<usize> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn tag_boundaries() {
+    for len in [59, 60, 61, 62, 63, 64, 125, 126, 127, 65520, 65530] {
+      let value = format!("{}==", "x".repeat(len));
+      let src = format!("@a={value};b=;c=x=y ");
+      let mut pos = 0;
+      let tags = parse(&src, &mut pos).unwrap();
+      assert_eq!(pos, src.len());
+      let pairs: Vec<_> = tags.iter().map(|tag| tag.get(&src)).collect();
+      assert_eq!(pairs, [("a", value.as_str()), ("b", ""), ("c", "x=y")]);
+    }
+  }
+
+  #[test]
+  fn dense_tags() {
+    let src = format!("@{}z=last ", "a=;".repeat(127));
+    let tags = parse(&src, &mut 0).unwrap();
+    assert_eq!(tags.len(), 128);
+    assert_eq!(tags[127].get(&src), ("z", "last"));
+  }
+
+  #[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512bw",
+    target_feature = "avx512f"
+  ))]
+  #[test]
+  fn compact_tags_at_capacity() {
+    for last in ["z=y", "z=y;"] {
+      let src = format!("@{}{last}", "a=x;".repeat(127));
+      let tags = compact_tags(&src.as_bytes()[1..]).unwrap();
+      assert_eq!(tags.len(), 128);
+      assert!(tags[..127].iter().all(|tag| tag.get(&src) == ("a", "x")));
+      assert_eq!(tags[127].get(&src), ("z", "y"));
+    }
+  }
 
   #[test]
   fn find_first_test() {
