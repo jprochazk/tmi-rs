@@ -1,10 +1,8 @@
 use core::arch::x86_64::{
-  __m512i, _mm512_cmpeq_epi8_mask, _mm512_load_si512, _mm512_loadu_si512, _mm512_movepi8_mask,
+  __m512i, _mm512_cmpeq_epi8_mask, _mm512_load_si512, _mm512_loadu_si512, _mm512_maskz_loadu_epi8,
+  _mm512_movepi8_mask,
 };
 use std::arch::x86_64::_mm512_movm_epi8;
-
-#[repr(align(64))]
-struct Align64([u8; 64]);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -51,12 +49,11 @@ impl Vector {
   /// by loading it into an intermediate buffer on the stack.
   #[inline(always)]
   pub fn load_unaligned_remainder(data: &[u8], offset: usize) -> Self {
-    unsafe {
-      let mut buf = Align64([0; 64]);
-      buf.0[..data.len() - offset].copy_from_slice(&data[offset..]);
-
-      Self(_mm512_load_si512(buf.0.as_ptr() as *const __m512i))
-    }
+    let tail = &data[offset..];
+    assert!(tail.len() <= Self::SIZE);
+    let mask = ((1u128 << tail.len()) - 1) as u64;
+    // SAFETY: The mask keeps us from reading past the end of the slice.
+    unsafe { Self(_mm512_maskz_loadu_epi8(mask, tail.as_ptr().cast())) }
   }
 
   #[inline(always)]
@@ -80,6 +77,11 @@ impl Vector {
 pub struct Mask(u64);
 
 impl Mask {
+  #[inline(always)]
+  pub fn bits(self) -> u64 {
+    self.0
+  }
+
   #[inline(always)]
   pub fn has_match(&self) -> bool {
     self.0 != 0
@@ -105,5 +107,24 @@ impl Match {
   #[inline(always)]
   pub fn as_index(&self) -> usize {
     self.0
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn load_unaligned_remainder() {
+    let data = [1u8; Vector::SIZE + 1];
+    for len in 0..=Vector::SIZE {
+      let chunk = Vector::load_unaligned_remainder(&data[..1 + len], 1);
+      let ones = chunk.eq(1).movemask().0;
+      assert_eq!(ones.trailing_ones() as usize, len);
+      assert_eq!(
+        chunk.eq(0).movemask().0.leading_ones() as usize,
+        Vector::SIZE - len
+      );
+    }
   }
 }
