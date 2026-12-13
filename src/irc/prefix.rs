@@ -57,6 +57,50 @@ pub(super) fn parse(src: &str, pos: &mut usize) -> Option<RawPrefix> {
   let bytes = src.as_bytes();
 
   let start = *pos + 1;
+  #[cfg(all(
+    feature = "simd",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw"
+  ))]
+  {
+    use super::wide::Vector;
+
+    let chunk = if bytes.len() - start >= Vector::SIZE {
+      Vector::load_unaligned(bytes, start)
+    } else {
+      Vector::load_unaligned_remainder(bytes, start)
+    };
+    let spaces = chunk.eq(b' ').movemask();
+    if spaces.has_match() {
+      let len = spaces.first_match().as_index();
+      let mask = (1u64 << len) - 1;
+      let bangs = chunk.eq(b'!').movemask().bits() & mask;
+      let ats = chunk.eq(b'@').movemask().bits() & mask;
+      let end = start + len;
+
+      if bangs.is_power_of_two() && ats.is_power_of_two() && bangs < ats {
+        let bang = start + bangs.trailing_zeros() as usize;
+        let at = start + ats.trailing_zeros() as usize;
+        *pos = end + 1;
+        return Some(RawPrefix {
+          nick: Some(Span::from(start..bang)),
+          user: Some(Span::from(bang + 1..at)),
+          host: Span::from(at + 1..end),
+        });
+      }
+
+      if bangs | ats == 0 {
+        *pos = end + 1;
+        return Some(RawPrefix {
+          nick: None,
+          user: None,
+          host: Span::from(start..end),
+        });
+      }
+    }
+  }
+
   let mut host_start = start;
   let mut nick = None;
   let mut nick_end = None;
@@ -85,4 +129,37 @@ pub(super) fn parse(src: &str, pos: &mut usize) -> Option<RawPrefix> {
   }
 
   None
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn prefix_boundaries() {
+    for len in [1, 58, 59, 60, 61, 128] {
+      let host = "h".repeat(len);
+      let src = format!(":n!u@{host} PRIVMSG #room :hi! @user");
+      let mut pos = 0;
+      let prefix = parse(&src, &mut pos).unwrap().get(&src);
+      assert_eq!(prefix.nick, Some("n"));
+      assert_eq!(prefix.user, Some("u"));
+      assert_eq!(prefix.host, host);
+      assert_eq!(&src[pos..], "PRIVMSG #room :hi! @user");
+    }
+  }
+
+  #[test]
+  fn prefix_forms() {
+    for (src, nick, user, host) in [
+      (":host CMD :!@", None, None, "host"),
+      (":n@host CMD :!@", Some("n"), None, "host"),
+      (":n!u@a@host CMD :!@", Some("n"), Some("u@a"), "host"),
+    ] {
+      let mut pos = 0;
+      let prefix = parse(src, &mut pos).unwrap().get(src);
+      assert_eq!(prefix, Prefix { nick, user, host });
+      assert_eq!(&src[pos..], "CMD :!@");
+    }
+  }
 }

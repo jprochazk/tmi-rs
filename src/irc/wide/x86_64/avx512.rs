@@ -78,6 +78,11 @@ pub struct Mask(u64);
 
 impl Mask {
   #[inline(always)]
+  pub fn bits(self) -> u64 {
+    self.0
+  }
+
+  #[inline(always)]
   pub fn has_match(&self) -> bool {
     self.0 != 0
   }
